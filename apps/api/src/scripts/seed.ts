@@ -33,12 +33,12 @@ async function main() {
   // Dynamic import after devnet-wallet.json exists so solana.ts loads it as authority
   const { createStrikeLadder } = await import("../services/roller.js");
 
-  console.log("Seeding 3-strike SOL 1h ladder (-3%, ATM, +3%) at 15 mUSDC each...");
+  console.log("Seeding 3-strike SOL 1h ladder (-1%, ATM, +1%) at 15 mUSDC each...");
   const { epochId, markets } = await createStrikeLadder({
     symbol: "SOL",
     durationSecs: 3600,
     depositUsdc: 15,
-    offsets: [-3, 0, 3],
+    offsets: [-1, 0, 1],
     autoRoll: true,
   });
 

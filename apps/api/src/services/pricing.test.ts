@@ -41,6 +41,28 @@ describe("pricing", () => {
     expect(upside).toBeLessThan(1500);
   });
 
+  it("prices 1h +/-1% SOL OTM strikes in the active 10%-15% YES band", () => {
+    const downside = estimateStrikePriceBps({
+      spotUsd: 100,
+      strikeUsd: 99, // -1%
+      direction: "below",
+      durationSecs: 3600,
+      annualVol: 0.8,
+    });
+    const upside = estimateStrikePriceBps({
+      spotUsd: 100,
+      strikeUsd: 101, // +1%
+      direction: "above",
+      durationSecs: 3600,
+      annualVol: 0.8,
+    });
+
+    expect(downside).toBeGreaterThan(1000);
+    expect(downside).toBeLessThan(1500);
+    expect(upside).toBeGreaterThan(1000);
+    expect(upside).toBeLessThan(1500);
+  });
+
   it("clamps extreme strikes to pm-AMM [100, 9900] bps bounds", () => {
     const farOtm = estimateStrikePriceBps({
       spotUsd: 150,

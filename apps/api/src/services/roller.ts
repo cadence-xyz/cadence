@@ -108,7 +108,7 @@ export async function createStrikeLadder(input: {
   annualVol?: number;
   autoRoll?: boolean;
 }): Promise<{ epochId: string; markets: TrackedMarket[] }> {
-  const offsets = input.offsets ?? [-3, 0, 3];
+  const offsets = input.offsets ?? [-1, 0, 1];
   const now = Math.floor(Date.now() / 1000);
   const label = formatDurationLabel(input.durationSecs);
   const epochId = `${input.symbol}-${label}-${now}`;

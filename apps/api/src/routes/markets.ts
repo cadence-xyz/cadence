@@ -31,7 +31,7 @@ const ladderSchema = z.object({
   symbol: z.enum(["SOL", "BTC", "ETH"]).default("SOL"),
   durationSecs: z.coerce.number().int().min(300).max(86400).default(3600),
   depositUsdc: z.coerce.number().min(10).max(500).default(15),
-  offsets: z.array(z.number().min(-25).max(25)).min(1).max(6).default([-3, 0, 3]),
+  offsets: z.array(z.number().min(-25).max(25)).min(1).max(6).default([-1, 0, 1]),
   annualVol: z.coerce.number().min(0.1).max(3).optional(),
   autoRoll: z.boolean().default(true),
 });
