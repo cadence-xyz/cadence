@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import type { StrikeDirection } from "./pricing.js";
 
 export type OracleSymbol = "SOL" | "BTC" | "ETH";
 
@@ -7,6 +8,7 @@ export interface ResolutionProof {
   marketPda: string;
   name: string;
   symbol: OracleSymbol;
+  direction: StrikeDirection;
   strikeUsd: number;
   settledPriceUsd: number;
   confidenceUsd: number;
@@ -19,9 +21,14 @@ export interface ResolutionProof {
 export interface TrackedMarket {
   marketPda: string;
   marketId: number;
+  epochId: string;
   name: string;
   symbol: OracleSymbol;
+  direction: StrikeDirection;
+  offsetPct: number;
   strikeUsd: number;
+  initialPriceBps: number;
+  annualVol: number;
   durationSecs: number;
   endTs: number;
   autoRoll: boolean;

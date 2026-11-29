@@ -3,53 +3,92 @@ export interface OraclePricePoint {
   priceUsd: number;
   confidenceUsd: number;
   publishTime: number;
-  source: "pyth-hermes";
+  source: "binance+coinbase" | "binance" | "coinbase";
 }
 
-const PYTH_FEED_IDS: Record<OraclePricePoint["symbol"], string> = {
-  SOL: "ef0d8b6fda2ceba41da15d4095d1da392a0d2f8ed0c6c7bc0f4cfac8c280b56d",
-  BTC: "e62df6c8b4a85fe1a67db44dc12de5db330f7ac66b72dc658afedf0f4a415b43",
-  ETH: "ff61491a931112ddf1bd8147cd1b641375f79f5825126d665480874634fd0ace",
-};
+const SYMBOLS: Array<OraclePricePoint["symbol"]> = ["SOL", "BTC", "ETH"];
 
-interface HermesResponse {
-  parsed?: Array<{
-    id: string;
-    price: {
-      price: string;
-      conf: string;
-      expo: number;
-      publish_time: number;
-    };
-  }>;
-}
-
-export async function fetchOraclePrices(): Promise<OraclePricePoint[]> {
-  const params = Object.values(PYTH_FEED_IDS)
-    .map((id) => `ids[]=${id}`)
-    .join("&");
-  const url = `https://hermes.pyth.network/v2/updates/price/latest?${params}`;
-  const res = await fetch(url);
-  if (!res.ok) {
-    throw new Error(`Pyth Hermes returned ${res.status}`);
+async function fetchBinancePrices(): Promise<Partial<Record<OraclePricePoint["symbol"], number>>> {
+  const pairParam = encodeURIComponent(JSON.stringify(SYMBOLS.map((s) => `${s}USDT`)));
+  const res = await fetch(`https://api.binance.com/api/v3/ticker/price?symbols=${pairParam}`);
+  if (!res.ok) throw new Error(`Binance returned ${res.status}`);
+  const rows = (await res.json()) as Array<{ symbol: string; price: string }>;
+  const out: Partial<Record<OraclePricePoint["symbol"], number>> = {};
+  for (const row of rows) {
+    const sym = row.symbol.replace(/USDT$/, "") as OraclePricePoint["symbol"];
+    if (SYMBOLS.includes(sym)) {
+      out[sym] = Number(row.price);
+    }
   }
-  const data = (await res.json()) as HermesResponse;
-  const idToSymbol = Object.fromEntries(
-    Object.entries(PYTH_FEED_IDS).map(([sym, id]) => [id, sym as OraclePricePoint["symbol"]]),
-  );
+  return out;
+}
 
-  return (data.parsed ?? [])
-    .map((entry) => {
-      const symbol = idToSymbol[entry.id];
-      if (!symbol) return null;
-      const scale = Math.pow(10, entry.price.expo);
-      return {
+async function fetchCoinbasePrice(symbol: OraclePricePoint["symbol"]): Promise<number> {
+  const res = await fetch(`https://api.coinbase.com/v2/prices/${symbol}-USD/spot`);
+  if (!res.ok) throw new Error(`Coinbase returned ${res.status}`);
+  const data = (await res.json()) as { data?: { amount?: string } };
+  const val = Number(data.data?.amount);
+  if (!Number.isFinite(val)) throw new Error(`Invalid Coinbase price for ${symbol}`);
+  return val;
+}
+
+/**
+ * Fetches live spot prices from Binance and Coinbase in parallel, returning the
+ * midpoint and cross-exchange spread as confidence. Falls back cleanly if one
+ * exchange is temporarily unavailable.
+ */
+export async function fetchOraclePrices(): Promise<OraclePricePoint[]> {
+  const now = Math.floor(Date.now() / 1000);
+  const [binanceResult, coinbaseResults] = await Promise.all([
+    fetchBinancePrices().catch(() => ({} as Partial<Record<OraclePricePoint["symbol"], number>>)),
+    Promise.all(
+      SYMBOLS.map(async (sym) => {
+        try {
+          return [sym, await fetchCoinbasePrice(sym)] as const;
+        } catch {
+          return [sym, undefined] as const;
+        }
+      }),
+    ),
+  ]);
+
+  const coinbaseMap = Object.fromEntries(coinbaseResults) as Partial<
+    Record<OraclePricePoint["symbol"], number>
+  >;
+
+  const points: OraclePricePoint[] = [];
+  for (const symbol of SYMBOLS) {
+    const b = binanceResult[symbol];
+    const c = coinbaseMap[symbol];
+    if (typeof b === "number" && typeof c === "number") {
+      points.push({
         symbol,
-        priceUsd: Number(entry.price.price) * scale,
-        confidenceUsd: Number(entry.price.conf) * scale,
-        publishTime: entry.price.publish_time,
-        source: "pyth-hermes" as const,
-      };
-    })
-    .filter((item): item is OraclePricePoint => item !== null);
+        priceUsd: (b + c) / 2,
+        confidenceUsd: Math.abs(b - c) / 2,
+        publishTime: now,
+        source: "binance+coinbase",
+      });
+    } else if (typeof b === "number") {
+      points.push({
+        symbol,
+        priceUsd: b,
+        confidenceUsd: b * 0.001,
+        publishTime: now,
+        source: "binance",
+      });
+    } else if (typeof c === "number") {
+      points.push({
+        symbol,
+        priceUsd: c,
+        confidenceUsd: c * 0.001,
+        publishTime: now,
+        source: "coinbase",
+      });
+    }
+  }
+
+  if (points.length === 0) {
+    throw new Error("All oracle price feeds failed");
+  }
+  return points;
 }

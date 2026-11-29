@@ -1,6 +1,11 @@
 import { PublicKey } from "@solana/web3.js";
 import { fetchOraclePrices } from "./oracle.js";
 import {
+  DEFAULT_ANNUAL_VOL,
+  type StrikeDirection,
+  estimateStrikePriceBps,
+} from "./pricing.js";
+import {
   type OracleSymbol,
   type ResolutionProof,
   type TrackedMarket,
@@ -24,8 +29,12 @@ function formatDurationLabel(durationSecs: number): string {
 
 export async function createRollingMarket(input: {
   symbol: OracleSymbol;
+  direction?: StrikeDirection;
+  offsetPct?: number;
   durationSecs: number;
   depositUsdc: number;
+  annualVol?: number;
+  epochId?: string;
   autoRoll?: boolean;
 }): Promise<TrackedMarket> {
   if (!canSignAuthority) {
@@ -40,24 +49,44 @@ export async function createRollingMarket(input: {
     throw new Error(`Pyth price feed unavailable for ${input.symbol}`);
   }
 
-  const strikeUsd = formatStrike(input.symbol, feed.priceUsd);
+  const offsetPct = input.offsetPct ?? 0;
+  const direction: StrikeDirection =
+    input.direction ?? (offsetPct < 0 ? "below" : "above");
+  const rawStrike = feed.priceUsd * (1 + offsetPct / 100);
+  const strikeUsd = formatStrike(input.symbol, rawStrike);
+  const annualVol = input.annualVol ?? DEFAULT_ANNUAL_VOL[input.symbol];
+  const initialPriceBps = estimateStrikePriceBps({
+    spotUsd: feed.priceUsd,
+    strikeUsd,
+    direction,
+    durationSecs: input.durationSecs,
+    annualVol,
+  });
+
   const label = formatDurationLabel(input.durationSecs);
-  const name = `${input.symbol} >= $${strikeUsd} in ${label}?`;
+  const cmp = direction === "below" ? "<=" : ">=";
+  const name = `${input.symbol} ${cmp} $${strikeUsd} in ${label}?`;
   const now = Math.floor(Date.now() / 1000);
+  const epochId = input.epochId ?? `${input.symbol}-${label}-${now}`;
 
   const created = await pmAmmClient.send.createMarket({
     name,
     durationSecs: input.durationSecs,
-    initialPriceBps: 5000,
+    initialPriceBps,
     depositUsdc: input.depositUsdc,
   });
 
   const tracked: TrackedMarket = {
     marketPda: created.marketPda,
     marketId: created.marketId,
+    epochId,
     name,
     symbol: input.symbol,
+    direction,
+    offsetPct,
     strikeUsd,
+    initialPriceBps,
+    annualVol,
     durationSecs: input.durationSecs,
     endTs: now + input.durationSecs,
     autoRoll: input.autoRoll ?? true,
@@ -69,6 +98,38 @@ export async function createRollingMarket(input: {
 
   recordTrackedMarket(tracked);
   return tracked;
+}
+
+export async function createStrikeLadder(input: {
+  symbol: OracleSymbol;
+  durationSecs: number;
+  depositUsdc: number;
+  offsets?: number[];
+  annualVol?: number;
+  autoRoll?: boolean;
+}): Promise<{ epochId: string; markets: TrackedMarket[] }> {
+  const offsets = input.offsets ?? [-3, 0, 3];
+  const now = Math.floor(Date.now() / 1000);
+  const label = formatDurationLabel(input.durationSecs);
+  const epochId = `${input.symbol}-${label}-${now}`;
+  const markets: TrackedMarket[] = [];
+
+  for (const offsetPct of offsets) {
+    const direction: StrikeDirection = offsetPct < 0 ? "below" : "above";
+    const created = await createRollingMarket({
+      symbol: input.symbol,
+      direction,
+      offsetPct,
+      durationSecs: input.durationSecs,
+      depositUsdc: input.depositUsdc,
+      annualVol: input.annualVol,
+      epochId,
+      autoRoll: input.autoRoll ?? true,
+    });
+    markets.push(created);
+  }
+
+  return { epochId, markets };
 }
 
 export async function resolveDueMarkets(): Promise<{
@@ -95,18 +156,27 @@ export async function resolveDueMarkets(): Promise<{
     const feed = prices.find((p) => p.symbol === item.symbol);
     if (!feed) continue;
 
-    const winner: "yes" | "no" =
-      feed.priceUsd >= item.strikeUsd ? "yes" : "no";
+    const conditionMet =
+      item.direction === "below"
+        ? feed.priceUsd <= item.strikeUsd
+        : feed.priceUsd >= item.strikeUsd;
+    const winner: "yes" | "no" = conditionMet ? "yes" : "no";
+    const marketPda = new PublicKey(item.marketPda);
 
-    const signature = await pmAmmClient.send.resolveMarket(
-      new PublicKey(item.marketPda),
-      winner,
-    );
+    const signature = await pmAmmClient.send.resolveMarket(marketPda, winner);
+
+    // Reclaim any LP residuals back into the Rolling House Treasury
+    try {
+      await pmAmmClient.send.claimLpResiduals(marketPda);
+    } catch {
+      // Residuals may already be zero or claimed
+    }
 
     const proof: ResolutionProof = {
       marketPda: item.marketPda,
       name: item.name,
       symbol: item.symbol,
+      direction: item.direction,
       strikeUsd: item.strikeUsd,
       settledPriceUsd: feed.priceUsd,
       confidenceUsd: feed.confidenceUsd,
@@ -122,8 +192,11 @@ export async function resolveDueMarkets(): Promise<{
     if (item.autoRoll) {
       const next = await createRollingMarket({
         symbol: item.symbol,
+        direction: item.direction,
+        offsetPct: item.offsetPct,
         durationSecs: item.durationSecs,
         depositUsdc: item.depositUsdc,
+        annualVol: item.annualVol,
         autoRoll: true,
       });
       rolled.push(next);
@@ -131,18 +204,4 @@ export async function resolveDueMarkets(): Promise<{
   }
 
   return { resolved, rolled };
-}
-
-export async function createCrowdVault(input: {
-  name: string;
-  commitDurationSecs: number;
-  marketDurationSecs: number;
-  minTotalUsdc: number;
-}) {
-  if (!canSignAuthority) {
-    throw new Error(
-      "No persistent builder wallet configured. Run `pnpm --filter @cadence/api seed` or set RESOLVER_SECRET_KEY.",
-    );
-  }
-  return pmAmmClient.send.createVault(input);
 }

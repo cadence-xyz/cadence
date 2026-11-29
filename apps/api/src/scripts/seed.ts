@@ -22,7 +22,6 @@ async function main() {
   const pubkey = wallet.publicKey.toBase58();
   console.log(`Builder wallet: ${pubkey}`);
 
-  // Request devnet mUSDC + SOL from the pm-AMM faucet (1 claim/hr limit)
   const faucetRes = await fetch(FAUCET_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -32,42 +31,23 @@ async function main() {
   console.log(`Faucet (${faucetRes.status}): ${faucetBody}`);
 
   // Dynamic import after devnet-wallet.json exists so solana.ts loads it as authority
-  const { createCrowdVault, createRollingMarket } = await import(
-    "../services/roller.js"
-  );
+  const { createStrikeLadder } = await import("../services/roller.js");
 
-  console.log("Creating Pyth-anchored SOL 15m rolling market...");
-  const solMarket = await createRollingMarket({
+  console.log("Seeding 3-strike SOL 1h ladder (-3%, ATM, +3%) at 15 mUSDC each...");
+  const { epochId, markets } = await createStrikeLadder({
     symbol: "SOL",
-    durationSecs: 900,
-    depositUsdc: 50,
-    autoRoll: true,
-  });
-  console.log(
-    `SOL market live: ${solMarket.name} -> https://solscan.io/account/${solMarket.marketPda}?cluster=devnet`,
-  );
-
-  console.log("Creating Pyth-anchored BTC 1h rolling market...");
-  const btcMarket = await createRollingMarket({
-    symbol: "BTC",
     durationSecs: 3600,
-    depositUsdc: 50,
+    depositUsdc: 15,
+    offsets: [-3, 0, 3],
     autoRoll: true,
   });
-  console.log(
-    `BTC market live: ${btcMarket.name} -> https://solscan.io/account/${btcMarket.marketPda}?cluster=devnet`,
-  );
 
-  console.log("Creating ETH Crowd-Bootstrapped Commitment Vault...");
-  const vault = await createCrowdVault({
-    name: "ETH breaks +2% in next 2h?",
-    commitDurationSecs: 1800,
-    marketDurationSecs: 7200,
-    minTotalUsdc: 50,
-  });
-  console.log(
-    `Commitment Vault live: https://solscan.io/account/${vault.vaultPda}?cluster=devnet`,
-  );
+  console.log(`Epoch live: ${epochId}`);
+  for (const m of markets) {
+    console.log(
+      `  - ${m.name} (seed ${(m.initialPriceBps / 100).toFixed(1)}% YES) -> https://solscan.io/account/${m.marketPda}?cluster=devnet`,
+    );
+  }
 }
 
 main().catch((err) => {
