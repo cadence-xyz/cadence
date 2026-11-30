@@ -1,9 +1,11 @@
 import { PublicKey } from "@solana/web3.js";
+import { config } from "../config.js";
 import { fetchOraclePrices } from "./oracle.js";
 import {
-  DEFAULT_ANNUAL_VOL,
   type StrikeDirection,
+  type VolSource,
   estimateStrikePriceBps,
+  fetchRealizedAnnualVol,
 } from "./pricing.js";
 import {
   type OracleSymbol,
@@ -27,6 +29,18 @@ function formatDurationLabel(durationSecs: number): string {
   return `${Math.round(durationSecs / 86400)}d`;
 }
 
+function assertActiveMarketCapacity(addingCount: number) {
+  const now = Math.floor(Date.now() / 1000);
+  const activeCount = getTrackedMarkets().filter(
+    (m) => m.status === "active" && m.endTs > now,
+  ).length;
+  if (activeCount + addingCount > config.MAX_ACTIVE_MARKETS) {
+    throw new Error(
+      `Active market cap exceeded: ${activeCount} active + ${addingCount} requested > MAX_ACTIVE_MARKETS (${config.MAX_ACTIVE_MARKETS})`,
+    );
+  }
+}
+
 export async function createRollingMarket(input: {
   symbol: OracleSymbol;
   direction?: StrikeDirection;
@@ -43,10 +57,21 @@ export async function createRollingMarket(input: {
     );
   }
 
-  const prices = await fetchOraclePrices();
+  assertActiveMarketCapacity(1);
+
+  const [prices, volInfo] = await Promise.all([
+    fetchOraclePrices(),
+    input.annualVol !== undefined
+      ? Promise.resolve<{ annualVol: number; volSource: VolSource }>({
+          annualVol: input.annualVol,
+          volSource: "override",
+        })
+      : fetchRealizedAnnualVol(input.symbol),
+  ]);
+
   const feed = prices.find((p) => p.symbol === input.symbol);
   if (!feed) {
-    throw new Error(`Pyth price feed unavailable for ${input.symbol}`);
+    throw new Error(`Oracle price feed unavailable for ${input.symbol}`);
   }
 
   const offsetPct = input.offsetPct ?? 0;
@@ -54,13 +79,12 @@ export async function createRollingMarket(input: {
     input.direction ?? (offsetPct < 0 ? "below" : "above");
   const rawStrike = feed.priceUsd * (1 + offsetPct / 100);
   const strikeUsd = formatStrike(input.symbol, rawStrike);
-  const annualVol = input.annualVol ?? DEFAULT_ANNUAL_VOL[input.symbol];
   const initialPriceBps = estimateStrikePriceBps({
     spotUsd: feed.priceUsd,
     strikeUsd,
     direction,
     durationSecs: input.durationSecs,
-    annualVol,
+    annualVol: volInfo.annualVol,
   });
 
   const label = formatDurationLabel(input.durationSecs);
@@ -86,10 +110,11 @@ export async function createRollingMarket(input: {
     offsetPct,
     strikeUsd,
     initialPriceBps,
-    annualVol,
+    annualVol: volInfo.annualVol,
+    volSource: volInfo.volSource,
     durationSecs: input.durationSecs,
     endTs: now + input.durationSecs,
-    autoRoll: input.autoRoll ?? true,
+    autoRoll: input.autoRoll ?? false,
     depositUsdc: input.depositUsdc,
     status: "active",
     createSignature: created.signature,
@@ -109,6 +134,8 @@ export async function createStrikeLadder(input: {
   autoRoll?: boolean;
 }): Promise<{ epochId: string; markets: TrackedMarket[] }> {
   const offsets = input.offsets ?? [-1, 0, 1];
+  assertActiveMarketCapacity(offsets.length);
+
   const now = Math.floor(Date.now() / 1000);
   const label = formatDurationLabel(input.durationSecs);
   const epochId = `${input.symbol}-${label}-${now}`;
@@ -124,7 +151,7 @@ export async function createStrikeLadder(input: {
       depositUsdc: input.depositUsdc,
       annualVol: input.annualVol,
       epochId,
-      autoRoll: input.autoRoll ?? true,
+      autoRoll: input.autoRoll ?? false,
     });
     markets.push(created);
   }
@@ -189,14 +216,13 @@ export async function resolveDueMarkets(): Promise<{
     recordResolution(proof);
     resolved.push(proof);
 
-    if (item.autoRoll) {
+    if (item.autoRoll && config.AUTO_ROLL_ENABLED) {
       const next = await createRollingMarket({
         symbol: item.symbol,
         direction: item.direction,
         offsetPct: item.offsetPct,
         durationSecs: item.durationSecs,
         depositUsdc: item.depositUsdc,
-        annualVol: item.annualVol,
         autoRoll: true,
       });
       rolled.push(next);

@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { config } from "../config.js";
+import { requireAdminAuth } from "../middleware/adminAuth.js";
 import { fetchOraclePrices } from "../services/oracle.js";
 import { getResolutionProofs } from "../services/registry.js";
 import {
@@ -22,18 +23,18 @@ const rollMarketSchema = z.object({
   direction: z.enum(["above", "below"]).optional(),
   offsetPct: z.coerce.number().min(-25).max(25).default(0),
   durationSecs: z.coerce.number().int().min(300).max(86400).default(3600),
-  depositUsdc: z.coerce.number().min(10).max(500).default(15),
+  depositUsdc: z.coerce.number().min(5).max(500).default(10),
   annualVol: z.coerce.number().min(0.1).max(3).optional(),
-  autoRoll: z.boolean().default(true),
+  autoRoll: z.boolean().default(false),
 });
 
 const ladderSchema = z.object({
   symbol: z.enum(["SOL", "BTC", "ETH"]).default("SOL"),
   durationSecs: z.coerce.number().int().min(300).max(86400).default(3600),
-  depositUsdc: z.coerce.number().min(10).max(500).default(15),
+  depositUsdc: z.coerce.number().min(5).max(500).default(10),
   offsets: z.array(z.number().min(-25).max(25)).min(1).max(6).default([-1, 0, 1]),
   annualVol: z.coerce.number().min(0.1).max(3).optional(),
-  autoRoll: z.boolean().default(true),
+  autoRoll: z.boolean().default(false),
 });
 
 marketsRouter.get("/health", (_req, res) => {
@@ -41,8 +42,11 @@ marketsRouter.get("/health", (_req, res) => {
     ok: true,
     service: "cadence-api",
     network: config.SOLANA_NETWORK,
+    usdcMint: config.USDC_MINT,
     authorityPubkey,
     canSignAuthority,
+    autoRollEnabled: config.AUTO_ROLL_ENABLED,
+    maxActiveMarkets: config.MAX_ACTIVE_MARKETS,
   });
 });
 
@@ -74,7 +78,7 @@ marketsRouter.get("/resolutions", (_req, res) => {
   res.json({ count: resolutions.length, resolutions });
 });
 
-marketsRouter.post("/markets/roll", async (req, res, next) => {
+marketsRouter.post("/markets/roll", requireAdminAuth, async (req, res, next) => {
   try {
     const parsed = rollMarketSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -88,7 +92,7 @@ marketsRouter.post("/markets/roll", async (req, res, next) => {
   }
 });
 
-marketsRouter.post("/markets/ladder", async (req, res, next) => {
+marketsRouter.post("/markets/ladder", requireAdminAuth, async (req, res, next) => {
   try {
     const parsed = ladderSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -102,7 +106,7 @@ marketsRouter.post("/markets/ladder", async (req, res, next) => {
   }
 });
 
-marketsRouter.post("/markets/resolve-due", async (_req, res, next) => {
+marketsRouter.post("/markets/resolve-due", requireAdminAuth, async (_req, res, next) => {
   try {
     const result = await resolveDueMarkets();
     res.json(result);
