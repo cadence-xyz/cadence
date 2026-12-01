@@ -1,0 +1,279 @@
+import { useEffect, useMemo, useState } from "react";
+import type { MarketAccount, PmAmmClient } from "@pm-amm/sdk";
+import { PublicKey } from "@solana/web3.js";
+import { USDC_SYMBOL } from "../lib/network";
+import { quoteSwap } from "../lib/pm-amm-helpers";
+
+export interface LadderMarket {
+  address: string;
+  name: string;
+  yesPrice: number;
+  noPrice: number;
+  lEff: number;
+  resolved: boolean;
+  winner: "yes" | "no" | null;
+  endTs: number;
+  secondsLeft: number;
+  lpDecay?: {
+    timeRemainingRatio: number;
+    liquidityDecayFactor: number;
+    expectedPoolValueFraction: number;
+  };
+  oracle: {
+    epochId?: string;
+    symbol: string;
+    direction?: "above" | "below";
+    offsetPct?: number;
+    strikeUsd: number;
+    initialPriceBps?: number;
+    annualVol?: number;
+    volSource?: string;
+  } | null;
+}
+
+interface HedgeCalculatorProps {
+  spotSol: number | null;
+  markets: LadderMarket[];
+  client: PmAmmClient;
+  canSign: boolean;
+  busyAddress: string | null;
+  onSelectMatch: (address: string | null) => void;
+  onExecuteHedge: (
+    marketAddress: string,
+    side: "usdcToYes" | "usdcToNo",
+    amountUsdc: number,
+  ) => Promise<void>;
+}
+
+const LEVERAGES = [2, 5, 10, 20];
+const BUDGETS = [5, 10, 25];
+
+export function HedgeCalculator({
+  spotSol,
+  markets,
+  client,
+  canSign,
+  busyAddress,
+  onSelectMatch,
+  onExecuteHedge,
+}: HedgeCalculatorProps) {
+  const [perpSide, setPerpSide] = useState<"long" | "short">("long");
+  const [entryPrice, setEntryPrice] = useState<string>("");
+  const [leverage, setLeverage] = useState<number>(10);
+  const [budgetUsdc, setBudgetUsdc] = useState<number>(10);
+  const [onChainMarket, setOnChainMarket] = useState<MarketAccount | null>(null);
+
+  useEffect(() => {
+    if (spotSol && entryPrice === "") {
+      setEntryPrice(spotSol.toFixed(2));
+    }
+  }, [spotSol, entryPrice]);
+
+  const entryNum = Number(entryPrice) || spotSol || 0;
+  const targetDirection = perpSide === "long" ? "below" : "above";
+
+  // Approximate danger zone (90% of margin distance)
+  const dangerPrice = useMemo(() => {
+    if (entryNum <= 0) return 0;
+    const move = 0.9 / leverage;
+    return perpSide === "long" ? entryNum * (1 - move) : entryNum * (1 + move);
+  }, [entryNum, leverage, perpSide]);
+
+  // Match the closest active strike in the protective direction
+  const matchedMarket = useMemo(() => {
+    const active = markets.filter((m) => !m.resolved && m.secondsLeft > 0);
+    if (active.length === 0) return null;
+
+    const directional = active.filter(
+      (m) => m.oracle?.direction === targetDirection,
+    );
+    const pool = directional.length > 0 ? directional : active;
+
+    if (dangerPrice <= 0) return pool[0];
+    return pool.reduce((best, curr) => {
+      const bestDist = Math.abs((best.oracle?.strikeUsd ?? entryNum) - dangerPrice);
+      const currDist = Math.abs((curr.oracle?.strikeUsd ?? entryNum) - dangerPrice);
+      return currDist < bestDist ? curr : best;
+    }, pool[0]);
+  }, [markets, targetDirection, dangerPrice, entryNum]);
+
+  useEffect(() => {
+    onSelectMatch(matchedMarket?.address ?? null);
+  }, [matchedMarket?.address, onSelectMatch]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!matchedMarket) {
+      setOnChainMarket(null);
+      return;
+    }
+    client
+      .fetchMarket(new PublicKey(matchedMarket.address))
+      .then((acc) => {
+        if (!cancelled) setOnChainMarket(acc);
+      })
+      .catch(() => {
+        if (!cancelled) setOnChainMarket(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, matchedMarket]);
+
+  const quotePreview = useMemo(() => {
+    if (!matchedMarket || budgetUsdc <= 0) return null;
+    if (onChainMarket) {
+      try {
+        const rawIn = Math.round(budgetUsdc * 1_000_000);
+        const q = quoteSwap(onChainMarket, "usdcToYes", rawIn);
+        const sharesOut = q.out / 1_000_000;
+        const multiplier = budgetUsdc > 0 ? sharesOut / budgetUsdc : 0;
+        return {
+          payoutUsdc: sharesOut,
+          multiplier,
+          feeUsdc: q.fee / 1_000_000,
+        };
+      } catch {
+        // Market may have just expired; fall back to spot price approximation
+      }
+    }
+    const approxPayout =
+      matchedMarket.yesPrice > 0 ? (budgetUsdc * 0.98) / matchedMarket.yesPrice : 0;
+    return {
+      payoutUsdc: approxPayout,
+      multiplier: budgetUsdc > 0 ? approxPayout / budgetUsdc : 0,
+      feeUsdc: budgetUsdc * 0.02,
+    };
+  }, [matchedMarket, onChainMarket, budgetUsdc]);
+
+  return (
+    <section className="calc-section">
+      <div className="section-label">Expiry hedge calculator</div>
+      <div className="calc-grid">
+        <div className="calc-controls">
+          <div className="control-row">
+            <span className="muted-label">Perp position</span>
+            <div className="segmented">
+              <button
+                type="button"
+                className={perpSide === "long" ? "seg active" : "seg"}
+                onClick={() => setPerpSide("long")}
+              >
+                Long SOL
+              </button>
+              <button
+                type="button"
+                className={perpSide === "short" ? "seg active" : "seg"}
+                onClick={() => setPerpSide("short")}
+              >
+                Short SOL
+              </button>
+            </div>
+          </div>
+
+          <div className="control-row">
+            <label className="muted-label" htmlFor="entry-price">
+              Entry price (USD)
+            </label>
+            <input
+              id="entry-price"
+              className="mono-input"
+              type="number"
+              step="0.01"
+              value={entryPrice}
+              onChange={(e) => setEntryPrice(e.target.value)}
+              placeholder="70.50"
+            />
+          </div>
+
+          <div className="control-row">
+            <span className="muted-label">Leverage</span>
+            <div className="pill-row">
+              {LEVERAGES.map((lev) => (
+                <button
+                  key={lev}
+                  type="button"
+                  className={leverage === lev ? "mini-btn active" : "mini-btn"}
+                  onClick={() => setLeverage(lev)}
+                >
+                  {lev}x
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="control-row">
+            <span className="muted-label">Hedge budget ({USDC_SYMBOL})</span>
+            <div className="pill-row">
+              {BUDGETS.map((amt) => (
+                <button
+                  key={amt}
+                  type="button"
+                  className={budgetUsdc === amt ? "mini-btn active" : "mini-btn"}
+                  onClick={() => setBudgetUsdc(amt)}
+                >
+                  ${amt}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="calc-summary">
+          <div className="summary-line">
+            <span className="muted-label">Est. danger zone</span>
+            <span className="mono">
+              {dangerPrice > 0 ? `$${dangerPrice.toFixed(2)}` : "--"}
+            </span>
+          </div>
+          <div className="summary-line">
+            <span className="muted-label">Matched strike</span>
+            <span className="strong-text">
+              {matchedMarket ? matchedMarket.name : "No active strike"}
+            </span>
+          </div>
+          <div className="summary-line">
+            <span className="muted-label">Est. payout if ITM</span>
+            <span className="mono">
+              {quotePreview
+                ? `$${quotePreview.payoutUsdc.toFixed(2)} (${quotePreview.multiplier.toFixed(1)}x)`
+                : "--"}
+            </span>
+          </div>
+          <div className="summary-line">
+            <span className="muted-label">pm-AMM fee (2%)</span>
+            <span className="mono">
+              {quotePreview ? `$${quotePreview.feeUsdc.toFixed(2)}` : "--"}
+            </span>
+          </div>
+
+          <p className="fine-note">
+            Settles strictly on price at expiry (not touch). You can exit early into the
+            pm-AMM pool at any time.
+          </p>
+
+          <button
+            type="button"
+            className="primary-cta"
+            disabled={
+              !canSign ||
+              !matchedMarket ||
+              busyAddress === matchedMarket.address
+            }
+            onClick={() => {
+              if (matchedMarket) {
+                onExecuteHedge(matchedMarket.address, "usdcToYes", budgetUsdc);
+              }
+            }}
+          >
+            {!canSign
+              ? "Connect wallet to hedge"
+              : matchedMarket
+                ? `Buy expiry hedge ($${budgetUsdc} ${USDC_SYMBOL})`
+                : "No live strike available"}
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}

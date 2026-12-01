@@ -1,13 +1,36 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ConnectionProvider,
+  WalletProvider,
+} from "@solana/wallet-adapter-react";
+import {
+  WalletModalProvider,
+  WalletMultiButton,
+} from "@solana/wallet-adapter-react-ui";
+import "@solana/wallet-adapter-react-ui/styles.css";
 import { PublicKey } from "@solana/web3.js";
-import { useBurnerWallet } from "./lib/useBurnerWallet";
+import {
+  HedgeCalculator,
+  type LadderMarket,
+} from "./components/HedgeCalculator";
+import {
+  API_URL,
+  IS_MAINNET,
+  RPC_URL,
+  SOLANA_NETWORK,
+  USDC_SYMBOL,
+  solscanAccountUrl,
+  solscanTxUrl,
+} from "./lib/network";
 import { marketState, minOutput, quoteSwap } from "./lib/pm-amm-helpers";
+import { useCadenceWallet } from "./lib/useCadenceWallet";
 
 interface OraclePrice {
   symbol: "SOL" | "BTC" | "ETH";
   priceUsd: number;
   confidenceUsd: number;
   publishTime: number;
+  source: string;
 }
 
 interface ResolutionProof {
@@ -22,44 +45,17 @@ interface ResolutionProof {
   resolvedAt: number;
 }
 
-interface ApiMarket {
-  address: string;
-  name: string;
-  yesPrice: number;
-  noPrice: number;
-  lEff: number;
-  resolved: boolean;
-  winner: "yes" | "no" | null;
-  endTs: number;
-  secondsLeft: number;
-  oracle: {
-    symbol: string;
-    strikeUsd: number;
-    autoRoll: boolean;
-    resolutionProof: ResolutionProof | null;
-  } | null;
+interface TreasurySummary {
+  authorityPubkey: string;
+  network: string;
+  activeMarkets: number;
+  resolvedMarkets: number;
+  totalSeededUsdc: number;
+  activeSeededUsdc: number;
+  avgLiquidityDecayFactor: number;
 }
 
-interface ApiVault {
-  address: string;
-  vaultId: number;
-  name: string;
-  yesUsdc: number;
-  noUsdc: number;
-  totalUsdc: number;
-  minTotalUsdc: number;
-  progressPct: number;
-  commitCount: number;
-  launched: boolean;
-  commitSecondsLeft: number;
-  marketAddress: string | null;
-}
-
-type Tab = "markets" | "vaults" | "oracle";
-
-const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:4001";
-const RPC_URL = import.meta.env.VITE_SOLANA_RPC_URL ?? "https://api.devnet.solana.com";
-const TRADE_SIZES = [1, 5, 10, 25];
+type Tab = "hedge" | "treasury" | "proofs";
 
 function formatCountdown(secs: number): string {
   if (secs <= 0) return "Expired";
@@ -70,36 +66,36 @@ function formatCountdown(secs: number): string {
   return `${m}m ${String(s).padStart(2, "0")}s`;
 }
 
-export function App() {
-  const { client, publicKey, balances, status, error, refresh } = useBurnerWallet({
-    storageKey: "cadence-devnet-burner",
-    rpc: RPC_URL,
-  });
+function CadenceShell() {
+  const [useDevnetBurner, setUseDevnetBurner] = useState<boolean>(!IS_MAINNET);
+  const wallet = useCadenceWallet(useDevnetBurner);
 
-  const [tab, setTab] = useState<Tab>("markets");
-  const [tradeUsdc, setTradeUsdc] = useState<number>(5);
+  const [tab, setTab] = useState<Tab>("hedge");
   const [showAll, setShowAll] = useState<boolean>(false);
+  const [matchedAddress, setMatchedAddress] = useState<string | null>(null);
   const [prices, setPrices] = useState<OraclePrice[]>([]);
-  const [markets, setMarkets] = useState<ApiMarket[]>([]);
-  const [vaults, setVaults] = useState<ApiVault[]>([]);
+  const [markets, setMarkets] = useState<LadderMarket[]>([]);
+  const [treasury, setTreasury] = useState<TreasurySummary | null>(null);
   const [resolutions, setResolutions] = useState<ResolutionProof[]>([]);
   const [busyAddress, setBusyAddress] = useState<string | null>(null);
-  const [toast, setToast] = useState<{ text: string; sig?: string } | null>(null);
+  const [notice, setNotice] = useState<{ text: string; tx?: string } | null>(
+    null,
+  );
 
   const loadData = useCallback(async () => {
     try {
-      const [mRes, vRes, pRes, rRes] = await Promise.all([
+      const [mRes, pRes, tRes, rRes] = await Promise.all([
         fetch(`${API_URL}/api/markets${showAll ? "?all=true" : ""}`),
-        fetch(`${API_URL}/api/vaults`),
         fetch(`${API_URL}/api/oracle/prices`),
+        fetch(`${API_URL}/api/treasury`),
         fetch(`${API_URL}/api/resolutions`),
       ]);
       if (mRes.ok) setMarkets((await mRes.json()).markets ?? []);
-      if (vRes.ok) setVaults((await vRes.json()).vaults ?? []);
       if (pRes.ok) setPrices((await pRes.json()).prices ?? []);
+      if (tRes.ok) setTreasury(await tRes.json());
       if (rRes.ok) setResolutions((await rRes.json()).resolutions ?? []);
     } catch {
-      // API may not be running yet
+      // API may not be running locally yet
     }
   }, [showAll]);
 
@@ -111,327 +107,508 @@ export function App() {
     return () => clearInterval(timer);
   }, [loadData]);
 
-  async function executeSwap(marketAddress: string, side: "usdcToYes" | "usdcToNo") {
-    if (!client) return;
-    setBusyAddress(marketAddress);
-    setToast({ text: `Quoting ${tradeUsdc} mUSDC ${side === "usdcToYes" ? "YES" : "NO"} swap...` });
-    try {
-      const pda = new PublicKey(marketAddress);
-      const market = await client.fetchMarket(pda);
-      if (!market) throw new Error("Market account not found on devnet");
+  const solPrice = useMemo(
+    () => prices.find((p) => p.symbol === "SOL") ?? null,
+    [prices],
+  );
 
-      const amountRaw = Math.round(tradeUsdc * 1_000_000);
-      const quote = quoteSwap(market, side, amountRaw);
-      const sig = await client.send.swap(pda, side, amountRaw, minOutput(quote));
-      const updated = await client.fetchMarket(pda);
-      const yesPct = updated ? (marketState(updated).price * 100).toFixed(1) : "?";
-      setToast({
-        text: `Filled $${tradeUsdc} ${side === "usdcToYes" ? "YES" : "NO"} (YES now ${yesPct}%)`,
-        sig,
+  const trackedVol = useMemo(() => {
+    const first = markets.find((m) => m.oracle?.annualVol);
+    return first?.oracle?.annualVol ?? null;
+  }, [markets]);
+
+  const executeSwap = useCallback(
+    async (
+      marketAddress: string,
+      side: "usdcToYes" | "usdcToNo",
+      amountUsdc = 5,
+    ) => {
+      if (!wallet.canSign) {
+        setNotice({ text: "Connect a Solana wallet to trade." });
+        return;
+      }
+      setBusyAddress(marketAddress);
+      setNotice({
+        text: `Quoting ${amountUsdc} ${USDC_SYMBOL} ${side === "usdcToYes" ? "YES" : "NO"} swap...`,
       });
-      refresh();
-      loadData();
-    } catch (e) {
-      setToast({ text: `Swap failed: ${e instanceof Error ? e.message : String(e)}` });
-    } finally {
-      setBusyAddress(null);
-    }
-  }
+      try {
+        const pda = new PublicKey(marketAddress);
+        const market = await wallet.client.fetchMarket(pda);
+        if (!market) throw new Error("Market account not found on-chain");
+        const rawIn = Math.round(amountUsdc * 1_000_000);
+        const quote = quoteSwap(market, side, rawIn);
+        const sig = await wallet.client.send.swap(
+          pda,
+          side,
+          rawIn,
+          minOutput(quote),
+        );
+        const updated = await wallet.client.fetchMarket(pda);
+        const yesPct = updated
+          ? (marketState(updated).price * 100).toFixed(1)
+          : "?";
+        setNotice({
+          text: `Filled $${amountUsdc} ${USDC_SYMBOL} ${side === "usdcToYes" ? "YES" : "NO"} (YES now ${yesPct}%).`,
+          tx: sig,
+        });
+        wallet.refresh();
+        loadData();
+      } catch (e) {
+        setNotice({
+          text: `Swap failed: ${e instanceof Error ? e.message : String(e)}`,
+        });
+      } finally {
+        setBusyAddress(null);
+      }
+    },
+    [wallet, loadData],
+  );
 
   async function claimMarket(marketAddress: string) {
-    if (!client) return;
+    if (!wallet.canSign) return;
     setBusyAddress(marketAddress);
-    setToast({ text: "Claiming winning outcome tokens..." });
+    setNotice({ text: "Claiming winning outcome tokens..." });
     try {
-      const sig = await client.send.claimWinnings(new PublicKey(marketAddress));
-      setToast({ text: "Winnings claimed to your burner wallet!", sig });
-      refresh();
+      const sig = await wallet.client.send.claimWinnings(
+        new PublicKey(marketAddress),
+      );
+      setNotice({ text: "Winnings claimed.", tx: sig });
+      wallet.refresh();
     } catch (e) {
-      setToast({ text: `Claim failed: ${e instanceof Error ? e.message : String(e)}` });
-    } finally {
-      setBusyAddress(null);
-    }
-  }
-
-  async function commitVault(vaultAddress: string, side: "yes" | "no", amountUsdc = 10) {
-    if (!client) return;
-    setBusyAddress(vaultAddress);
-    setToast({ text: `Committing $${amountUsdc} mUSDC (${side.toUpperCase()}) to vault...` });
-    try {
-      const sig = await client.send.vaultCommit(new PublicKey(vaultAddress), side, amountUsdc);
-      setToast({ text: `Committed $${amountUsdc} ${side.toUpperCase()} to Commitment Vault!`, sig });
-      refresh();
-      loadData();
-    } catch (e) {
-      setToast({ text: `Commit failed: ${e instanceof Error ? e.message : String(e)}` });
-    } finally {
-      setBusyAddress(null);
-    }
-  }
-
-  async function triggerResolveDue() {
-    setToast({ text: "Checking Pyth Hermes for due markets..." });
-    try {
-      const res = await fetch(`${API_URL}/api/markets/resolve-due`, { method: "POST" });
-      const data = await res.json();
-      setToast({
-        text: `Resolved ${data.resolved?.length ?? 0} due markets, rolled ${data.rolled?.length ?? 0} new epochs.`,
+      setNotice({
+        text: `Claim failed: ${e instanceof Error ? e.message : String(e)}`,
       });
+    } finally {
+      setBusyAddress(null);
+    }
+  }
+
+  async function depositLp(marketAddress: string, amountUsdc = 10) {
+    if (!wallet.canSign) {
+      setNotice({ text: "Connect a wallet to add liquidity." });
+      return;
+    }
+    setBusyAddress(marketAddress);
+    setNotice({ text: `Depositing $${amountUsdc} ${USDC_SYMBOL} liquidity...` });
+    try {
+      const sig = await wallet.client.send.depositLiquidity(
+        new PublicKey(marketAddress),
+        amountUsdc,
+      );
+      setNotice({
+        text: `Deposited $${amountUsdc} ${USDC_SYMBOL} directly into pm-AMM pool.`,
+        tx: sig,
+      });
+      wallet.refresh();
       loadData();
     } catch (e) {
-      setToast({ text: `Oracle check failed: ${e instanceof Error ? e.message : String(e)}` });
+      setNotice({
+        text: `Deposit failed: ${e instanceof Error ? e.message : String(e)}`,
+      });
+    } finally {
+      setBusyAddress(null);
     }
   }
 
   return (
-    <main className="container">
-      <header className="header">
-        <div>
-          <div className="brand-row">
-            <h1>Cadence</h1>
-            <span className="tag">SOLANA pm-AMM</span>
-          </div>
-          <p className="subtitle">
-            Rolling micro-markets, crowd-bootstrapped vaults &amp; Pyth auto-resolution
-          </p>
+    <div className="page">
+      <header className="topbar">
+        <div className="brand">
+          <span className="wordmark">Cadence</span>
+          <span className={IS_MAINNET ? "net-pill mainnet" : "net-pill"}>
+            {SOLANA_NETWORK}
+          </span>
         </div>
-        <div className="wallet-card">
-          <div className="label">Devnet Burner Wallet ({status})</div>
-          <div className="mono">{publicKey ? `${publicKey.toBase58().slice(0, 10)}...` : "..."}</div>
-          {balances && (
-            <div className="balances">
-              <span>{balances.usdc.toFixed(2)} mUSDC</span>
-              <span>{balances.sol.toFixed(3)} SOL</span>
-            </div>
+
+        <nav className="nav-links">
+          <button
+            type="button"
+            className={tab === "hedge" ? "nav-link active" : "nav-link"}
+            onClick={() => setTab("hedge")}
+          >
+            Hedge
+          </button>
+          <button
+            type="button"
+            className={tab === "treasury" ? "nav-link active" : "nav-link"}
+            onClick={() => setTab("treasury")}
+          >
+            Treasury
+          </button>
+          <button
+            type="button"
+            className={tab === "proofs" ? "nav-link active" : "nav-link"}
+            onClick={() => setTab("proofs")}
+          >
+            Proofs
+          </button>
+        </nav>
+
+        <div className="wallet-area">
+          {!IS_MAINNET && wallet.mode !== "adapter" && (
+            <button
+              type="button"
+              className="ghost-link"
+              onClick={() => setUseDevnetBurner((v) => !v)}
+            >
+              {useDevnetBurner ? "Burner on" : "Use burner"}
+            </button>
           )}
-          {error && <div className="error">{error}</div>}
+          <WalletMultiButton />
         </div>
       </header>
 
-      {prices.length > 0 && (
-        <div className="ticker">
-          <span className="ticker-label">PYTH LIVE</span>
-          {prices.map((p) => (
-            <span key={p.symbol} className="ticker-item">
-              <strong>{p.symbol}</strong> ${p.priceUsd.toLocaleString(undefined, { maximumFractionDigits: 2 })}
+      <section className="intro">
+        <p className="lead">
+          <em className="serif-italic">Expiry hedging for Solana perps.</em>{" "}
+          Rolling 3-strike SOL markets priced with live realized volatility on
+          the{" "}
+          <a
+            href="https://predict-pm-amm.dev/"
+            target="_blank"
+            rel="noreferrer"
+            className="editorial-link"
+          >
+            $PREDICT pm-AMM
+          </a>
+          .
+        </p>
+
+        <div className="meta-strip">
+          <span>
+            SOL{" "}
+            <strong className="mono">
+              {solPrice ? `$${solPrice.priceUsd.toFixed(2)}` : "--"}
+            </strong>
+          </span>
+          {trackedVol && (
+            <span>
+              24h vol <strong className="mono">{(trackedVol * 100).toFixed(1)}%</strong>
             </span>
-          ))}
+          )}
+          {wallet.publicKey && (
+            <span className="mono">
+              {wallet.publicKey.toBase58().slice(0, 4)}..
+              {wallet.publicKey.toBase58().slice(-4)}
+              {wallet.balances
+                ? ` · ${wallet.balances.usdc.toFixed(2)} ${USDC_SYMBOL} · ${wallet.balances.sol.toFixed(3)} SOL`
+                : ""}
+            </span>
+          )}
+          {wallet.error && <span className="error-text">{wallet.error}</span>}
         </div>
-      )}
+      </section>
 
-      <nav className="tabs">
-        <button className={tab === "markets" ? "tab active" : "tab"} onClick={() => setTab("markets")}>
-          Rolling Markets ({markets.length})
-        </button>
-        <button className={tab === "vaults" ? "tab active" : "tab"} onClick={() => setTab("vaults")}>
-          Crowd Vaults ({vaults.length})
-        </button>
-        <button className={tab === "oracle" ? "tab active" : "tab"} onClick={() => setTab("oracle")}>
-          Oracle Proofs ({resolutions.length})
-        </button>
-      </nav>
-
-      {toast && (
-        <div className="banner">
-          <span>{toast.text}</span>
-          {toast.sig && (
+      {notice && (
+        <div className="notice">
+          <span>{notice.text}</span>
+          {notice.tx && (
             <a
-              href={`https://solscan.io/tx/${toast.sig}?cluster=devnet`}
+              href={solscanTxUrl(notice.tx)}
               target="_blank"
               rel="noreferrer"
+              className="editorial-link"
             >
-              View on Solscan
+              Solscan ↗
             </a>
           )}
         </div>
       )}
 
-      {tab === "markets" && (
+      {tab === "hedge" && (
         <>
-          <div className="toolbar">
-            <div className="size-group">
-              <span className="label">Trade size:</span>
-              {TRADE_SIZES.map((sz) => (
-                <button
-                  key={sz}
-                  className={tradeUsdc === sz ? "chip active" : "chip"}
-                  onClick={() => setTradeUsdc(sz)}
-                >
-                  ${sz}
-                </button>
-              ))}
+          <HedgeCalculator
+            spotSol={solPrice?.priceUsd ?? null}
+            markets={markets}
+            client={wallet.client}
+            canSign={wallet.canSign}
+            busyAddress={busyAddress}
+            onSelectMatch={setMatchedAddress}
+            onExecuteHedge={executeSwap}
+          />
+
+          <section className="ladder-section">
+            <div className="section-header">
+              <span className="section-label">Strike ladder</span>
+              <label className="subtle-toggle">
+                <input
+                  type="checkbox"
+                  checked={showAll}
+                  onChange={(e) => setShowAll(e.target.checked)}
+                />
+                Show expired &amp; resolved
+              </label>
             </div>
-            <label className="toggle">
-              <input
-                type="checkbox"
-                checked={showAll}
-                onChange={(e) => setShowAll(e.target.checked)}
-              />
-              Show expired &amp; resolved
-            </label>
-          </div>
 
-          <section className="grid">
             {markets.length === 0 ? (
-              <div className="card">
-                <h2>No active markets indexed yet</h2>
-                <p className="muted">
-                  Run <code>pnpm --filter @cadence/api seed</code> to fund a Devnet builder wallet
-                  and create live Pyth-anchored rolling markets.
-                </p>
-              </div>
+              <p className="empty-state">
+                No active strikes indexed yet. Start the API or seed an epoch
+                with <code>pnpm --filter @cadence/api seed</code>.
+              </p>
             ) : (
-              markets.map((m) => (
-                <article key={m.address} className="card">
-                  <div className="card-top">
-                    <h2>{m.name}</h2>
-                    <span className={m.resolved ? "pill resolved" : "pill"}>
-                      {m.resolved
-                        ? `Resolved: ${m.winner?.toUpperCase()}`
-                        : formatCountdown(m.secondsLeft)}
-                    </span>
-                  </div>
+              <div className="three-col">
+                {markets.map((m) => {
+                  const isMatch = matchedAddress === m.address;
+                  const mult = m.yesPrice > 0 ? 1 / m.yesPrice : 0;
+                  const colLabel =
+                    m.oracle?.offsetPct !== undefined
+                      ? m.oracle.offsetPct < 0
+                        ? `Downside (${m.oracle.offsetPct}%)`
+                        : m.oracle.offsetPct > 0
+                          ? `Upside (+${m.oracle.offsetPct}%)`
+                          : "At the money (0%)"
+                      : "pm-AMM pool";
 
-                  {m.oracle && (
-                    <div className="meta-row">
-                      <span className="oracle-badge">PYTH {m.oracle.symbol}</span>
-                      <span className="muted">Strike ${m.oracle.strikeUsd}</span>
-                    </div>
-                  )}
+                  return (
+                    <article
+                      key={m.address}
+                      className={isMatch ? "strike-col matched" : "strike-col"}
+                    >
+                      <div className="col-kicker">
+                        <span>{colLabel}</span>
+                        <span className="mono">
+                          {m.resolved
+                            ? `Won ${m.winner?.toUpperCase()}`
+                            : formatCountdown(m.secondsLeft)}
+                        </span>
+                      </div>
 
-                  <div className="prob-bar">
-                    <div className="prob-yes" style={{ width: `${(m.yesPrice * 100).toFixed(1)}%` }} />
-                  </div>
-
-                  <div className="odds">
-                    <span className="yes-text">YES {(m.yesPrice * 100).toFixed(1)}%</span>
-                    <span className="no-text">NO {(m.noPrice * 100).toFixed(1)}%</span>
-                  </div>
-
-                  {m.resolved ? (
-                    <div className="actions">
-                      <button
-                        disabled={status !== "ready" || busyAddress === m.address}
-                        onClick={() => claimMarket(m.address)}
+                      <a
+                        href={solscanAccountUrl(m.address)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="strike-title"
                       >
-                        Claim Winnings
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="actions">
-                      <button
-                        disabled={status !== "ready" || busyAddress === m.address}
-                        onClick={() => executeSwap(m.address, "usdcToYes")}
-                      >
-                        Buy YES (${tradeUsdc})
-                      </button>
-                      <button
-                        className="secondary"
-                        disabled={status !== "ready" || busyAddress === m.address}
-                        onClick={() => executeSwap(m.address, "usdcToNo")}
-                      >
-                        Buy NO (${tradeUsdc})
-                      </button>
-                    </div>
-                  )}
-                </article>
-              ))
+                        {m.name}
+                      </a>
+
+                      <div className="hairline-bar">
+                        <div
+                          className="hairline-fill"
+                          style={{ width: `${(m.yesPrice * 100).toFixed(1)}%` }}
+                        />
+                      </div>
+
+                      <div className="odds-row mono">
+                        <span>YES {(m.yesPrice * 100).toFixed(1)}%</span>
+                        <span>{mult > 0 ? `${mult.toFixed(1)}x` : "--"}</span>
+                      </div>
+
+                      {m.lpDecay && (
+                        <div className="decay-note mono">
+                          L(t)/L0 {(m.lpDecay.liquidityDecayFactor * 100).toFixed(0)}%
+                        </div>
+                      )}
+
+                      {m.resolved ? (
+                        <div className="strike-actions">
+                          <button
+                            type="button"
+                            className="mini-action"
+                            disabled={!wallet.canSign || busyAddress === m.address}
+                            onClick={() => claimMarket(m.address)}
+                          >
+                            Claim winnings
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="strike-actions">
+                          <button
+                            type="button"
+                            className="mini-action primary"
+                            disabled={!wallet.canSign || busyAddress === m.address}
+                            onClick={() => executeSwap(m.address, "usdcToYes", 5)}
+                          >
+                            Buy YES ($5)
+                          </button>
+                          <button
+                            type="button"
+                            className="mini-action"
+                            disabled={!wallet.canSign || busyAddress === m.address}
+                            onClick={() => executeSwap(m.address, "usdcToNo", 5)}
+                          >
+                            Buy NO ($5)
+                          </button>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
             )}
           </section>
         </>
       )}
 
-      {tab === "vaults" && (
-        <section className="grid">
-          {vaults.length === 0 ? (
-            <div className="card">
-              <h2>No Commitment Vaults found</h2>
-              <p className="muted">
-                Seed a crowd-bootstrapped vault with <code>pnpm --filter @cadence/api seed</code>.
-              </p>
+      {tab === "treasury" && (
+        <section className="treasury-section">
+          <div className="section-label">Rolling house treasury &amp; LP decay</div>
+          <p className="body-muted">
+            Non-custodial liquidity. Cadence seeds each epoch from its own
+            authority treasury and reclaims residuals on expiry. External LPs
+            deposit directly into live pm-AMM pools on-chain.
+          </p>
+
+          {treasury && (
+            <div className="stats-row">
+              <div>
+                <div className="muted-label">Active strikes</div>
+                <div className="stat-val mono">{treasury.activeMarkets}</div>
+              </div>
+              <div>
+                <div className="muted-label">Seeded ({USDC_SYMBOL})</div>
+                <div className="stat-val mono">${treasury.totalSeededUsdc}</div>
+              </div>
+              <div>
+                <div className="muted-label">Avg L(t)/L0</div>
+                <div className="stat-val mono">
+                  {(treasury.avgLiquidityDecayFactor * 100).toFixed(1)}%
+                </div>
+              </div>
+              <div>
+                <div className="muted-label">Resolved epochs</div>
+                <div className="stat-val mono">{treasury.resolvedMarkets}</div>
+              </div>
             </div>
+          )}
+
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Strike</th>
+                  <th>YES</th>
+                  <th>L(t)/L0</th>
+                  <th>E[V(t)]</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {markets.filter((m) => !m.resolved).map((m) => (
+                  <tr key={m.address}>
+                    <td>{m.name}</td>
+                    <td className="mono">{(m.yesPrice * 100).toFixed(1)}%</td>
+                    <td className="mono">
+                      {m.lpDecay
+                        ? `${(m.lpDecay.liquidityDecayFactor * 100).toFixed(1)}%`
+                        : "--"}
+                    </td>
+                    <td className="mono">
+                      {m.lpDecay
+                        ? `${(m.lpDecay.expectedPoolValueFraction * 100).toFixed(1)}%`
+                        : "--"}
+                    </td>
+                    <td className="right">
+                      <button
+                        type="button"
+                        className="mini-action"
+                        disabled={!wallet.canSign || busyAddress === m.address}
+                        onClick={() => depositLp(m.address, 10)}
+                      >
+                        Add $10 LP
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {tab === "proofs" && (
+        <section className="proofs-section">
+          <div className="section-label">Verifiable settlement log</div>
+          <p className="body-muted">
+            Every expired strike settles against the Binance + Coinbase spot
+            midpoint at expiry, with the on-chain transaction recorded below.
+          </p>
+
+          {resolutions.length === 0 ? (
+            <p className="empty-state">
+              No settled epochs recorded yet. Proofs appear here automatically
+              once an active strike expires and resolves.
+            </p>
           ) : (
-            vaults.map((v) => (
-              <article key={v.address} className="card">
-                <div className="card-top">
-                  <h2>{v.name}</h2>
-                  <span className="pill">
-                    {v.launched ? "Launched" : formatCountdown(v.commitSecondsLeft)}
-                  </span>
-                </div>
-                <p className="muted">
-                  ${v.totalUsdc.toFixed(1)} / ${v.minTotalUsdc.toFixed(0)} mUSDC committed ({v.commitCount} LPs)
-                </p>
-                <div className="prob-bar">
-                  <div className="prob-yes" style={{ width: `${v.progressPct.toFixed(1)}%` }} />
-                </div>
-                {!v.launched && (
-                  <div className="actions">
-                    <button
-                      disabled={status !== "ready" || busyAddress === v.address}
-                      onClick={() => commitVault(v.address, "yes", 10)}
-                    >
-                      Commit $10 YES
-                    </button>
-                    <button
-                      className="secondary"
-                      disabled={status !== "ready" || busyAddress === v.address}
-                      onClick={() => commitVault(v.address, "no", 10)}
-                    >
-                      Commit $10 NO
-                    </button>
-                  </div>
-                )}
-              </article>
-            ))
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Market</th>
+                    <th>Strike</th>
+                    <th>Settled</th>
+                    <th>Winner</th>
+                    <th>Proof</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {resolutions.map((r) => (
+                    <tr key={r.marketPda}>
+                      <td>{r.name}</td>
+                      <td className="mono">${r.strikeUsd}</td>
+                      <td className="mono">
+                        ${r.settledPriceUsd.toFixed(2)} (±${r.confidenceUsd.toFixed(2)})
+                      </td>
+                      <td className="mono">{r.winner.toUpperCase()}</td>
+                      <td>
+                        <a
+                          href={solscanTxUrl(r.signature)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="editorial-link"
+                        >
+                          Tx ↗
+                        </a>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </section>
       )}
 
-      {tab === "oracle" && (
-        <section>
-          <div className="toolbar">
-            <span className="muted">
-              Verifiable Pyth Hermes settlement log for Cadence auto-resolved markets
-            </span>
-            <button className="chip active" onClick={triggerResolveDue}>
-              Check &amp; Resolve Due Now
-            </button>
-          </div>
-          {resolutions.length === 0 ? (
-            <div className="card">
-              <h2>No oracle resolutions recorded yet</h2>
-              <p className="muted">
-                When a Pyth-tracked rolling market expires, Cadence automatically resolves it
-                on-chain and logs the settlement proof here.
-              </p>
-            </div>
-          ) : (
-            <div className="grid">
-              {resolutions.map((r) => (
-                <article key={r.marketPda} className="card">
-                  <div className="card-top">
-                    <h2>{r.name}</h2>
-                    <span className="pill resolved">{r.winner.toUpperCase()} WON</span>
-                  </div>
-                  <p className="muted">
-                    Strike: ${r.strikeUsd} | Settled: ${r.settledPriceUsd.toFixed(2)} (+/- $
-                    {r.confidenceUsd.toFixed(2)})
-                  </p>
-                  <a
-                    href={`https://solscan.io/tx/${r.signature}?cluster=devnet`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="link"
-                  >
-                    Resolution Tx on Solscan
-                  </a>
-                </article>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-    </main>
+      <footer className="footer">
+        <p>
+          Binary expiry-settled markets on Solana pm-AMM (not touch-based
+          liquidation insurance). Trading real USDC on Mainnet involves risk of
+          total loss of premium.
+        </p>
+        <div className="footer-links">
+          <a
+            href="https://github.com/cadence-xyz/cadence"
+            target="_blank"
+            rel="noreferrer"
+            className="editorial-link"
+          >
+            GitHub ↗
+          </a>
+          <a
+            href="https://predict-pm-amm.dev/"
+            target="_blank"
+            rel="noreferrer"
+            className="editorial-link"
+          >
+            pm-AMM docs ↗
+          </a>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+export function App() {
+  // Wallet Standard automatically discovers Phantom, Solflare, and Backpack.
+  const wallets = useMemo(() => [], []);
+
+  return (
+    <ConnectionProvider endpoint={RPC_URL}>
+      <WalletProvider wallets={wallets} autoConnect>
+        <WalletModalProvider>
+          <CadenceShell />
+        </WalletModalProvider>
+      </WalletProvider>
+    </ConnectionProvider>
   );
 }
