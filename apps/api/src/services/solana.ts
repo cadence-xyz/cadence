@@ -79,6 +79,7 @@ export async function listMarkets(onlyActive = true) {
               strikeUsd: tracked.strikeUsd,
               initialPriceBps: tracked.initialPriceBps,
               annualVol: tracked.annualVol,
+              volSource: tracked.volSource ?? "fallback",
               autoRoll: tracked.autoRoll,
               resolutionProof: tracked.resolutionProof ?? null,
             }

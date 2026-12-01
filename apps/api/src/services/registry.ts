@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import type { StrikeDirection } from "./pricing.js";
+import type { StrikeDirection, VolSource } from "./pricing.js";
 
 export type OracleSymbol = "SOL" | "BTC" | "ETH";
 
@@ -29,6 +29,7 @@ export interface TrackedMarket {
   strikeUsd: number;
   initialPriceBps: number;
   annualVol: number;
+  volSource?: VolSource;
   durationSecs: number;
   endTs: number;
   autoRoll: boolean;

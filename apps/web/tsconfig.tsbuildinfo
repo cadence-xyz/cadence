@@ -1,1 +1,0 @@
-{"root":["./src/App.tsx","./src/main.tsx","./src/polyfills.ts","./src/vite-env.d.ts","./src/lib/burner.ts","./src/lib/pm-amm-helpers.ts","./src/lib/useBurnerWallet.ts"],"version":"5.9.3"}

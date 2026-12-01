@@ -1,6 +1,7 @@
 const SECONDS_PER_YEAR = 365 * 24 * 60 * 60;
 
 export type StrikeDirection = "above" | "below";
+export type VolSource = "realized-24h" | "fallback" | "override";
 
 export const DEFAULT_ANNUAL_VOL: Record<"SOL" | "BTC" | "ETH", number> = {
   SOL: 0.8,
@@ -23,6 +24,60 @@ export function normalCdf(x: number): number {
       t) *
       Math.exp(-absX * absX);
   return 0.5 * (1 + sign * y);
+}
+
+/**
+ * Computes annualized realized volatility from equally spaced close prices
+ * using sample standard deviation of log returns, clamped to [0.15, 2.5].
+ */
+export function computeRealizedAnnualVol(
+  closes: number[],
+  intervalSecs = 3600,
+): number | null {
+  if (closes.length < 3 || intervalSecs <= 0) return null;
+
+  const logReturns: number[] = [];
+  for (let i = 1; i < closes.length; i++) {
+    const prev = closes[i - 1];
+    const curr = closes[i];
+    if (prev <= 0 || curr <= 0) return null;
+    logReturns.push(Math.log(curr / prev));
+  }
+
+  const mean = logReturns.reduce((sum, r) => sum + r, 0) / logReturns.length;
+  const variance =
+    logReturns.reduce((sum, r) => sum + (r - mean) ** 2, 0) /
+    (logReturns.length - 1);
+  const periodsPerYear = SECONDS_PER_YEAR / intervalSecs;
+  const annualVol = Math.sqrt(variance * periodsPerYear);
+
+  if (!Number.isFinite(annualVol) || annualVol <= 0) return null;
+  return Math.max(0.15, Math.min(2.5, Number(annualVol.toFixed(4))));
+}
+
+/**
+ * Fetches 25 hourly candles from Binance to compute 24h realized annualized vol,
+ * falling back cleanly to DEFAULT_ANNUAL_VOL if the request fails.
+ */
+export async function fetchRealizedAnnualVol(
+  symbol: "SOL" | "BTC" | "ETH",
+): Promise<{ annualVol: number; volSource: VolSource }> {
+  try {
+    const res = await fetch(
+      `https://api.binance.com/api/v3/klines?symbol=${symbol}USDT&interval=1h&limit=25`,
+    );
+    if (!res.ok) throw new Error(`Binance klines returned ${res.status}`);
+    const rows = (await res.json()) as Array<Array<string | number>>;
+    const closes = rows.map((row) => Number(row[4])).filter(Number.isFinite);
+    const computed = computeRealizedAnnualVol(closes, 3600);
+    if (computed !== null) {
+      return { annualVol: computed, volSource: "realized-24h" };
+    }
+  } catch {
+    // Fall back to default vol if klines endpoint is unavailable
+  }
+
+  return { annualVol: DEFAULT_ANNUAL_VOL[symbol], volSource: "fallback" };
 }
 
 /**

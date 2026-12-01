@@ -4,4 +4,5 @@ data/
 .env
 .env.local
 devnet-wallet.json
+*.tsbuildinfo
 *.log
