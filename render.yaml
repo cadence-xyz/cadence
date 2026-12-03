@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: cadence-api
+    runtime: node
+    plan: free
+    branch: staging
+    buildCommand: corepack enable && pnpm install --frozen-lockfile && pnpm --filter @cadence/api build
+    startCommand: pnpm --filter @cadence/api start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: SOLANA_NETWORK
+        value: devnet
+      - key: SOLANA_RPC_URL
+        value: https://api.devnet.solana.com
+      - key: PM_AMM_PROGRAM_ID
+        value: GV1FMGHRYBjQLaghE5fnGuYCuCcpdt3GD5xEX3TwN16y
+      - key: AUTO_ROLL_ENABLED
+        value: "false"
+      - key: MAX_ACTIVE_MARKETS
+        value: "6"
+      - key: RESOLVER_SECRET_KEY
+        sync: false
+      - key: ADMIN_API_KEY
+        sync: false
