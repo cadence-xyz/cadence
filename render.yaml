@@ -5,7 +5,7 @@ services:
     plan: free
     branch: staging
     buildCommand: corepack enable && pnpm install --frozen-lockfile && pnpm --filter @cadence/api build
-    startCommand: pnpm --filter @cadence/api start
+    startCommand: cd apps/api && ./node_modules/.bin/tsx dist/index.js
     healthCheckPath: /api/health
     envVars:
       - key: NODE_VERSION
