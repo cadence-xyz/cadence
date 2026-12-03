@@ -2,7 +2,8 @@ import { Router } from "express";
 import { z } from "zod";
 import { config } from "../config.js";
 import { requireAdminAuth } from "../middleware/adminAuth.js";
-import { fetchOraclePrices } from "../services/oracle.js";
+import { fetchOraclePrices, fetchSol24hHistory } from "../services/oracle.js";
+import { computeRealizedAnnualVol } from "../services/pricing.js";
 import { getResolutionProofs } from "../services/registry.js";
 import {
   createRollingMarket,
@@ -66,8 +67,12 @@ marketsRouter.get("/treasury", (_req, res) => {
 
 marketsRouter.get("/oracle/prices", async (_req, res, next) => {
   try {
-    const prices = await fetchOraclePrices();
-    res.json({ prices });
+    const [prices, solCloses] = await Promise.all([
+      fetchOraclePrices(),
+      fetchSol24hHistory(),
+    ]);
+    const realizedVol24h = computeRealizedAnnualVol(solCloses, 3600);
+    res.json({ prices, solSparkline24h: solCloses, realizedVol24h });
   } catch (err) {
     next(err);
   }

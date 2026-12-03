@@ -4,7 +4,7 @@
  *
  * On first load, a keypair is created in the browser (localStorage) and funded
  * by the pm-AMM faucet (1,000 mUSDC + a little devnet SOL for fees). The
- * returned client signs with it directly — no popups.
+ * returned client signs with it directly (no popups).
  *
  * DEVNET ONLY: the secret key lives in localStorage. Never use this pattern
  * with real funds; for mainnet, use a real wallet or an embedded-wallet
